@@ -1,34 +1,34 @@
 #!/usr/bin/env python3
-"""
-Telegram music scheduler for GitHub Actions.
+"""Telegram music scheduler and daily channel maintenance for GitHub Actions.
 
-Forwards random non-Persian audio tracks from a source channel to one or more
-destination groups.
+Daily tasks (once per Tehran calendar day, including the first execution):
+  1. Publish a full-day Tehran weather report to @souvenirs_daily.
+  2. Scan the latest CAPTION_SCAN_LIMIT messages in @souvenirs_playlist and
+     append a clickable 𓆩 ♬ 𓆪 link where the caption has no link.
 
-Scheduling is handled by GitHub Actions, not by this Python process.
+Music forwarding:
+  quarter_hour -> Orphic Musics only
+  hourly       -> all three destinations
+  all          -> all three destinations (manual testing)
 
-RUN_MODE:
-    quarter_hour -> send only destinations with interval <= 15 minutes
-    hourly       -> send all destinations
-    all          -> send all destinations (useful for manual testing)
-
-Local execution:
-    Requires tg_session.txt next to this script.
-
-GitHub Actions:
-    Uses TELEGRAM_SESSION environment variable instead of tg_session.txt.
-
-Dependencies:
-    pip install telethon
+GitHub Actions handles scheduling. Persistent state is stored in
+recent_sent.json and daily_state.json in the repository root.
 """
 
 import asyncio
+import json
 import os
 import random
 import re
 import unicodedata
+from datetime import datetime
 from pathlib import Path
+from urllib.error import URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
 
+from dotenv import load_dotenv
 from telethon import TelegramClient, functions, types
 from telethon.errors import (
     AuthKeyUnregisteredError,
@@ -39,69 +39,39 @@ from telethon.sessions import StringSession
 
 
 # ============================================================================
-# CONFIG
+# CONFIGURATION
 # ============================================================================
 
-API_ID = int(os.getenv("TELEGRAM_API_ID", "38653687"))
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
 
-API_HASH = os.getenv(
-    "TELEGRAM_API_HASH",
-    "4128638ef0592e794e96be6c611aad15",
-)
+API_ID_RAW = os.getenv("TELEGRAM_API_ID")
+API_HASH = os.getenv("TELEGRAM_API_HASH")
+if not API_ID_RAW or not API_HASH:
+    raise RuntimeError(
+        "TELEGRAM_API_ID and TELEGRAM_API_HASH must be set in .env "
+        "or the environment. No API hash is hardcoded in this script."
+    )
+API_ID = int(API_ID_RAW)
 
 SOURCE_CHANNEL = "@souvenirs_playlist"
-FETCH_LIMIT = 500
+SOURCE_CHANNEL_LINK = "https://t.me/souvenirs_playlist"
+DAILY_CHANNEL = "@souvenirs_daily"
+TEHRAN_TZ = ZoneInfo("Asia/Tehran")
 
-# GitHub Actions sets this.
-#
-# quarter_hour -> Orphic Musics only
-# hourly       -> all destinations
-# all          -> all destinations
+FETCH_LIMIT = 500
+CAPTION_SCAN_LIMIT = 500  # Latest 500 source-channel messages per daily scan.
 RUN_MODE = os.getenv("RUN_MODE", "all").strip().lower()
 
+RECENT_SENT_PATH = BASE_DIR / "recent_sent.json"
+DAILY_STATE_PATH = BASE_DIR / "daily_state.json"
 
-# ============================================================================
-# TELEGRAM SESSION
-# ============================================================================
+# Tehran coordinates (Open-Meteo does not require an API key for this use).
+TEHRAN_LATITUDE = 35.6892
+TEHRAN_LONGITUDE = 51.3890
+OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 
-def load_session_string() -> str:
-    """
-    Load the Telethon StringSession.
-
-    GitHub Actions:
-        TELEGRAM_SESSION environment variable.
-
-    Local execution:
-        tg_session.txt next to this script.
-    """
-
-    env_session = os.getenv("TELEGRAM_SESSION")
-
-    if env_session:
-        return env_session.strip()
-
-    session_file = Path(__file__).resolve().parent / "tg_session.txt"
-
-    if not session_file.exists():
-        raise FileNotFoundError(
-            "No Telegram session found. "
-            "Set TELEGRAM_SESSION or create tg_session.txt."
-        )
-
-    session = session_file.read_text(encoding="utf-8").strip()
-
-    if not session:
-        raise ValueError("Telegram session is empty.")
-
-    return session
-
-
-SESSION_STRING = load_session_string()
-
-
-# ============================================================================
-# DESTINATIONS
-# ============================================================================
+CAPTION_LINK_LABEL = "𓆩 ♬ 𓆪"
 
 DESTINATIONS_CFG = [
     {
@@ -126,7 +96,7 @@ DESTINATIONS_CFG = [
 
 
 # ============================================================================
-# PERSIAN ARTISTS
+# PERSIAN ARTIST FILTER (preserved from the original script)
 # ============================================================================
 
 PERSIAN_ARTISTS = [
@@ -147,19 +117,85 @@ PERSIAN_ARTISTS = [
 ]
 
 _PERSIAN_PATTERN = re.compile(
-    r"(?<![A-Za-z])("
-    + "|".join(re.escape(n) for n in PERSIAN_ARTISTS)
+    r"(?<![A-Za-z])(" + "|".join(re.escape(n) for n in PERSIAN_ARTISTS)
     + r")(?![A-Za-z])",
     re.IGNORECASE,
 )
 
+_URL_PATTERN = re.compile(
+    r"(?:https?://|www\.|t\.me/|telegram\.me/|tg://)", re.IGNORECASE
+)
+
 
 # ============================================================================
-# HELPERS
+# SESSION AND PERSISTENT STATE
+# ============================================================================
+
+def load_session_string() -> str:
+    env_session = os.getenv("TELEGRAM_SESSION")
+    if env_session and env_session.strip():
+        return env_session.strip()
+
+    session_file = BASE_DIR / "tg_session.txt"
+    if not session_file.exists():
+        raise FileNotFoundError(
+            "No Telegram session found. Set TELEGRAM_SESSION or create "
+            "tg_session.txt next to scheduler.py."
+        )
+
+    session = session_file.read_text(encoding="utf-8").strip()
+    if not session:
+        raise ValueError("Telegram session is empty.")
+    return session
+
+
+def load_json(path: Path, default):
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        raise RuntimeError(f"Could not read valid JSON from {path.name}: {exc}")
+
+
+def save_json(path: Path, value) -> None:
+    temp_path = path.with_suffix(path.suffix + ".tmp")
+    temp_path.write_text(
+        json.dumps(value, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    temp_path.replace(path)
+
+
+def load_recent_sent() -> list[int]:
+    data = load_json(RECENT_SENT_PATH, [])
+    if not isinstance(data, list):
+        raise ValueError("recent_sent.json must contain a JSON list.")
+    result = []
+    for item in data[-100:]:
+        try:
+            result.append(int(item))
+        except (TypeError, ValueError):
+            continue
+    return result
+
+
+def load_daily_state() -> dict:
+    data = load_json(DAILY_STATE_PATH, {})
+    if not isinstance(data, dict):
+        raise ValueError("daily_state.json must contain a JSON object.")
+    return data
+
+
+def tehran_now() -> datetime:
+    return datetime.now(TEHRAN_TZ)
+
+
+# ============================================================================
+# GENERAL HELPERS AND MUSIC FILTER
 # ============================================================================
 
 def norm(s: str) -> str:
-    """Fuzzy normalize: strip accents, lowercase, remove non-alphanumerics."""
     s = unicodedata.normalize("NFKD", s)
     s = "".join(c for c in s if not unicodedata.combining(c))
     return re.sub(r"[^a-z0-9]", "", s.lower())
@@ -167,130 +203,425 @@ def norm(s: str) -> str:
 
 def is_persian_song(msg) -> bool:
     parts = []
-
     if msg.audio:
         parts.append(getattr(msg.audio, "performer", "") or "")
         parts.append(getattr(msg.audio, "title", "") or "")
-
     if msg.file and msg.file.name:
         parts.append(msg.file.name)
-
     return bool(_PERSIAN_PATTERN.search(" ".join(parts)))
 
 
 def get_due_destinations(destinations):
-    """
-    Determine which destinations should run in this execution.
-
-    quarter_hour:
-        Only 15-minute destinations.
-
-    hourly:
-        All destinations.
-
-    all:
-        All destinations.
-    """
-
+    if RUN_MODE == "maintenance_only":
+        return []
     if RUN_MODE == "quarter_hour":
-        return [
-            d for d in destinations
-            if d["interval_min"] <= 15
-        ]
-
+        return [d for d in destinations if d["interval_min"] <= 15]
     if RUN_MODE in ("hourly", "all"):
         return destinations
-
     raise ValueError(
-        f"Invalid RUN_MODE={RUN_MODE!r}. "
-        "Expected: quarter_hour, hourly, or all."
+        f"Invalid RUN_MODE={RUN_MODE!r}. Expected: maintenance_only, quarter_hour, hourly, or all."
     )
 
 
 async def resolve_private_group(client, invite_hash: str):
-    invite = await client(
-        functions.messages.CheckChatInviteRequest(invite_hash)
-    )
-
+    invite = await client(functions.messages.CheckChatInviteRequest(invite_hash))
     if isinstance(invite, types.ChatInviteAlready):
         return invite.chat
-
-    result = await client(
-        functions.messages.ImportChatInviteRequest(invite_hash)
-    )
-
+    result = await client(functions.messages.ImportChatInviteRequest(invite_hash))
     print(f"   joined new group: {result.chats[0].title}")
-
     return result.chats[0]
 
 
-async def send_to_destination(client, dest, songs, recent_sent):
+# ============================================================================
+# WEATHER REPORT
+# ============================================================================
+
+WEATHER_CODES = {
+    0: "Clear sky ☀️",
+    1: "Mainly clear 🌤️",
+    2: "Partly cloudy ⛅",
+    3: "Overcast ☁️",
+    45: "Fog 🌫️",
+    48: "Depositing rime fog 🌫️",
+    51: "Light drizzle 🌦️",
+    53: "Moderate drizzle 🌦️",
+    55: "Dense drizzle 🌧️",
+    56: "Light freezing drizzle 🌧️",
+    57: "Dense freezing drizzle 🌧️",
+    61: "Slight rain 🌧️",
+    63: "Moderate rain 🌧️",
+    65: "Heavy rain 🌧️",
+    66: "Light freezing rain 🌧️",
+    67: "Heavy freezing rain 🌧️",
+    71: "Slight snow 🌨️",
+    73: "Moderate snow 🌨️",
+    75: "Heavy snow ❄️",
+    77: "Snow grains 🌨️",
+    80: "Slight rain showers 🌦️",
+    81: "Moderate rain showers 🌧️",
+    82: "Violent rain showers ⛈️",
+    85: "Slight snow showers 🌨️",
+    86: "Heavy snow showers ❄️",
+    95: "Thunderstorm ⛈️",
+    96: "Thunderstorm with slight hail ⛈️",
+    99: "Thunderstorm with heavy hail ⛈️",
+}
+
+
+def _weather_api_request() -> dict:
+    params = {
+        "latitude": TEHRAN_LATITUDE,
+        "longitude": TEHRAN_LONGITUDE,
+        "timezone": "Asia/Tehran",
+        # Include yesterday so the current Tehran date still has its 00:00–23:00
+        # hourly series when this is the first run late in the day.
+        "past_days": 1,
+        "forecast_days": 2,
+        "current": (
+            "temperature_2m,relative_humidity_2m,apparent_temperature,"
+            "precipitation,weather_code,wind_speed_10m"
+        ),
+        "hourly": (
+            "temperature_2m,relative_humidity_2m,precipitation_probability,"
+            "precipitation,weather_code,wind_speed_10m"
+        ),
+        "daily": (
+            "weather_code,temperature_2m_max,temperature_2m_min,"
+            "precipitation_probability_max,sunrise,sunset"
+        ),
+        "temperature_unit": "celsius",
+        "wind_speed_unit": "kmh",
+    }
+    url = OPEN_METEO_URL + "?" + urlencode(params)
+    request = Request(url, headers={"User-Agent": "TelegramDailyWeather/1.0"})
+    with urlopen(request, timeout=25) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _fmt(value, suffix="", digits=0):
+    if value is None:
+        return "—"
+    try:
+        number = float(value)
+        return f"{number:.{digits}f}{suffix}"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def build_weather_report(data: dict, now: datetime) -> str:
+    current = data.get("current", {})
+    hourly = data.get("hourly", {})
+    daily = data.get("daily", {})
+    today = now.date().isoformat()
+
+    daily_index = next(
+        (i for i, day in enumerate(daily.get("time", [])) if day == today),
+        0,
+    )
+
+    def daily_value(key):
+        values = daily.get(key, [])
+        return values[daily_index] if daily_index < len(values) else None
+
+    current_code = current.get("weather_code")
+    current_desc = WEATHER_CODES.get(current_code, "Unknown conditions")
+
+    lines = [
+        "🌤️ WEATHER REPORT — TEHRAN",
+        f"📅 {now.strftime('%A, %d %B %Y')}",
+        f"🕛 Report generated: {now.strftime('%H:%M')} (Asia/Tehran)",
+        "",
+        "NOW",
+        f"{current_desc} | Temperature: {_fmt(current.get('temperature_2m'), '°C')} "
+        f"(feels like {_fmt(current.get('apparent_temperature'), '°C')})",
+        f"Humidity: {_fmt(current.get('relative_humidity_2m'), '%')} | "
+        f"Wind: {_fmt(current.get('wind_speed_10m'), ' km/h')} | "
+        f"Precipitation: {_fmt(current.get('precipitation'), ' mm', 1)}",
+        "",
+        "TODAY'S OUTLOOK",
+        f"Conditions: {WEATHER_CODES.get(daily_value('weather_code'), '—')}",
+        f"Temperature: {_fmt(daily_value('temperature_2m_min'), '°C')} – "
+        f"{_fmt(daily_value('temperature_2m_max'), '°C')}",
+        f"Maximum precipitation probability: "
+        f"{_fmt(daily_value('precipitation_probability_max'), '%')}",
+    ]
+
+    sunrise = daily_value("sunrise")
+    sunset = daily_value("sunset")
+    if sunrise or sunset:
+        sunrise_text = sunrise.split("T")[-1] if sunrise else "—"
+        sunset_text = sunset.split("T")[-1] if sunset else "—"
+        lines.append(f"Sunrise: {sunrise_text} | Sunset: {sunset_text}")
+
+    lines.extend(["", "HOURLY FORECAST (TEHRAN TIME)"])
+    times = hourly.get("time", [])
+    for i, timestamp in enumerate(times):
+        if not timestamp.startswith(today):
+            continue
+        hour = timestamp.split("T")[-1][:5]
+        temp = hourly.get("temperature_2m", [])
+        code = hourly.get("weather_code", [])
+        rain = hourly.get("precipitation_probability", [])
+        wind = hourly.get("wind_speed_10m", [])
+        humidity = hourly.get("relative_humidity_2m", [])
+        precipitation = hourly.get("precipitation", [])
+
+        def at(values, index=i):
+            return values[index] if index < len(values) else None
+
+        description = WEATHER_CODES.get(at(code), "—")
+        # Keep each hourly row compact enough for Telegram.
+        lines.append(
+            f"{hour}  {_fmt(at(temp), '°C')}  {description}  "
+            f"Rain {_fmt(at(rain), '%')}  Wind {_fmt(at(wind), ' km/h')}  "
+            f"RH {_fmt(at(humidity), '%')}  Precip {_fmt(at(precipitation), ' mm', 1)}"
+        )
+
+    lines.extend(["", "Source: Open-Meteo", "https://open-meteo.com/"])
+    report = "\n".join(lines)
+    # Telegram message hard limit is 4096 characters. The expected report is
+    # substantially shorter, but keep a defensive truncation.
+    return report[:4000]
+
+
+async def send_daily_weather(client, daily_entity, now: datetime) -> None:
+    print("\n🌦️ Fetching Tehran weather forecast...")
+    try:
+        data = await asyncio.to_thread(_weather_api_request)
+        report = build_weather_report(data, now)
+        await client.send_message(daily_entity, report, link_preview=False)
+        print("   ✅ Tehran weather report sent to souvenirs_daily.")
+    except (URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+        raise RuntimeError(f"Weather request failed: {type(exc).__name__}: {exc}") from exc
+
+
+# ============================================================================
+# SOURCE-CAPTION LINK MAINTENANCE
+# ============================================================================
+
+def caption_contains_link(message) -> bool:
+    text = message.message or ""
+    if _URL_PATTERN.search(text):
+        return True
+    for entity in (message.entities or []):
+        if isinstance(entity, (types.MessageEntityUrl, types.MessageEntityTextUrl)):
+            return True
+    return False
+
+
+def utf16_length(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+async def maintain_source_captions(client) -> tuple[int, int, int]:
+    """Append the clickable channel label to latest source messages lacking URLs.
+
+    Existing formatting entities are preserved. Messages the account cannot edit
+    are logged and counted as failures so the daily scan can be retried later.
     """
-    Forward one non-Persian audio song to one destination.
+    print(
+        f"\n🔎 Checking the latest {CAPTION_SCAN_LIMIT} messages in "
+        f"{SOURCE_CHANNEL} for caption links..."
+    )
+    checked = edited = failed = 0
 
-    Returns True on success.
-    """
+    async for message in client.iter_messages(
+        SOURCE_CHANNEL, limit=CAPTION_SCAN_LIMIT
+    ):
+        if message is None or message.action:
+            continue
+        # Only inspect actual text/caption messages, including media with empty captions.
+        if not message.message and not message.media:
+            continue
 
-    pool = [s for s in songs if s.id not in recent_sent]
+        checked += 1
+        if caption_contains_link(message):
+            continue
 
+        original = message.message or ""
+        prefix = original.rstrip()
+        separator = "\n\n" if prefix else ""
+        new_text = f"{prefix}{separator}{CAPTION_LINK_LABEL}"
+        offset = utf16_length(f"{prefix}{separator}")
+        length = utf16_length(CAPTION_LINK_LABEL)
+
+        entities = list(message.entities or [])
+        entities.append(
+            types.MessageEntityTextUrl(
+                offset=offset,
+                length=length,
+                url=SOURCE_CHANNEL_LINK,
+            )
+        )
+
+        try:
+            await client.edit_message(
+                SOURCE_CHANNEL,
+                message.id,
+                new_text,
+                parse_mode=None,
+                formatting_entities=entities,
+                link_preview=False,
+            )
+            edited += 1
+            print(f"   ✏️ Added channel link to source message {message.id}.")
+        except Exception as exc:
+            failed += 1
+            print(
+                f"   ❌ Could not edit source message {message.id}: "
+                f"{type(exc).__name__}: {exc}"
+            )
+
+    print(
+        f"   Caption scan finished: checked={checked}, "
+        f"edited={edited}, failed={failed}."
+    )
+    return checked, edited, failed
+
+
+# ============================================================================
+# DESTINATION MESSAGE LINKS AND SONG ANNOUNCEMENTS
+# ============================================================================
+
+def destination_message_link(entity, message_id: int) -> str | None:
+    username = getattr(entity, "username", None)
+    if username:
+        return f"https://t.me/{username}/{message_id}"
+
+    # Telegram's /c/ links work for private channels and supergroups.
+    if isinstance(entity, types.Channel):
+        return f"https://t.me/c/{entity.id}/{message_id}"
+
+    return None
+
+
+async def announce_forwarded_song(
+    client, daily_entity, destination, forwarded_message, source_song
+) -> bool:
+    if forwarded_message is None:
+        print("   ⚠️ Telegram returned no forwarded-message object; cannot build link.")
+        return False
+
+    message_id = getattr(forwarded_message, "id", None)
+    if not message_id:
+        print("   ⚠️ Forwarded message has no ID; cannot build link.")
+        return False
+
+    link = destination_message_link(destination["entity"], message_id)
+    if not link:
+        print(
+            f"   ⚠️ Cannot construct a direct message link for "
+            f"{destination['label']} (it may be a basic group)."
+        )
+        return False
+
+    artist = (getattr(source_song.audio, "performer", "") or "Unknown artist") if source_song.audio else "Unknown artist"
+    title = (getattr(source_song.audio, "title", "") or "Untitled") if source_song.audio else "Untitled"
+    text = (
+        "🎵 NEW SONG SHARED\n"
+        f"Destination: {destination['label']}\n"
+        f"Track: {title}\n"
+        f"Artist: {artist}\n\n"
+        f"🔗 Open the shared message: {link}"
+    )
+
+    try:
+        await client.send_message(daily_entity, text, link_preview=False)
+        print("   📣 Shared-song link posted to souvenirs_daily.")
+        return True
+    except Exception as exc:
+        print(
+            f"   ❌ Could not post song link to {DAILY_CHANNEL}: "
+            f"{type(exc).__name__}: {exc}"
+        )
+        return False
+
+
+# ============================================================================
+# MUSIC FORWARDING
+# ============================================================================
+
+async def send_to_destination(client, daily_entity, dest, songs, recent_sent):
+    pool = [song for song in songs if song.id not in recent_sent]
     if not pool:
         pool = songs[:]
-
     random.shuffle(pool)
 
     for song in pool[:10]:
         try:
-            await client.forward_messages(
-                dest["entity"],
-                song,
-            )
+            forwarded = await client.forward_messages(dest["entity"], song)
+            if isinstance(forwarded, (list, tuple)):
+                forwarded_message = forwarded[0] if forwarded else None
+            else:
+                forwarded_message = forwarded
 
-            artist = (
-                getattr(song.audio, "performer", "") or "—"
-                if song.audio
-                else "—"
-            )
-
-            title = (
-                getattr(song.audio, "title", "") or "—"
-                if song.audio
-                else "—"
-            )
-
+            artist = (getattr(song.audio, "performer", "") or "—") if song.audio else "—"
+            title = (getattr(song.audio, "title", "") or "—") if song.audio else "—"
             print(
-                f"   ✅ {dest['label']} ← msg {song.id}  | "
+                f"   ✅ {dest['label']} ← source msg {song.id} | "
                 f"{artist} — {title}"
             )
 
             recent_sent.append(song.id)
+            del recent_sent[:-100]
 
-            if len(recent_sent) > 100:
-                recent_sent.pop(0)
-
+            # This notification is attempted for every successful group forward.
+            await announce_forwarded_song(
+                client, daily_entity, dest, forwarded_message, song
+            )
             return True
 
-        except (
-            ChatSendVideosForbiddenError,
-            ChatSendMediaForbiddenError,
-        ) as e:
-
+        except (ChatSendVideosForbiddenError, ChatSendMediaForbiddenError) as exc:
             print(
-                f"   ⏭️  {dest['label']} rejected {song.id}: "
-                f"{type(e).__name__}"
+                f"   ⏭️ {dest['label']} rejected source msg {song.id}: "
+                f"{type(exc).__name__}"
             )
-
             continue
-
-        except Exception as e:
-
+        except Exception as exc:
             print(
-                f"   ❌ {dest['label']} error: "
-                f"{type(e).__name__}: {e}"
+                f"   ❌ {dest['label']} error: {type(exc).__name__}: {exc}"
             )
-
             return False
 
     return False
+
+
+# ============================================================================
+# DAILY TASK COORDINATOR
+# ============================================================================
+
+async def run_daily_tasks(client, daily_entity, state: dict, now: datetime) -> None:
+    today = now.date().isoformat()
+    changed = False
+
+    # Separate date markers prevent a successful weather post from being
+    # duplicated just because caption editing later encounters an error.
+    if state.get("last_weather_date") != today:
+        try:
+            await send_daily_weather(client, daily_entity, now)
+            state["last_weather_date"] = today
+            changed = True
+            save_json(DAILY_STATE_PATH, state)
+        except Exception as exc:
+            print(f"   ❌ Daily weather task failed: {type(exc).__name__}: {exc}")
+
+    if state.get("last_caption_scan_date") != today:
+        try:
+            _, _, failed = await maintain_source_captions(client)
+            if failed == 0:
+                state["last_caption_scan_date"] = today
+                changed = True
+                save_json(DAILY_STATE_PATH, state)
+            else:
+                print(
+                    "   ⚠️ Caption scan had edit failures; it will be retried "
+                    "on the next workflow execution."
+                )
+        except Exception as exc:
+            print(f"   ❌ Caption maintenance failed: {type(exc).__name__}: {exc}")
+
+    if not changed:
+        print(f"\n📅 Daily tasks already completed for {today} (or are pending retry).")
 
 
 # ============================================================================
@@ -298,220 +629,131 @@ async def send_to_destination(client, dest, songs, recent_sent):
 # ============================================================================
 
 async def main():
-
-    print("=" * 70)
-    print("Telegram Music Scheduler")
+    now = tehran_now()
+    print("=" * 76)
+    print("Telegram Music Scheduler + Daily Channel Maintenance")
+    print(f"Tehran time: {now.strftime('%Y-%m-%d %H:%M:%S %Z')}")
     print(f"RUN_MODE: {RUN_MODE}")
-    print("=" * 70)
+    print("=" * 76)
 
     client = TelegramClient(
-        StringSession(SESSION_STRING),
+        StringSession(load_session_string()),
         API_ID,
         API_HASH,
     )
-
     await client.connect()
 
     try:
-
-        # ---------------------------------------------------------------
-        # Verify Telegram session
-        # ---------------------------------------------------------------
-
         try:
             me = await client.get_me()
-
             if me is None:
-                print("❌ Telegram authentication failed.")
-                return
-
-            name = (
+                raise RuntimeError("Telegram authentication failed: get_me() returned None.")
+            account_name = (
                 getattr(me, "first_name", None)
                 or getattr(me, "username", None)
                 or "Unknown"
             )
+            print(f"🔐 Telegram authenticated as: {account_name}")
+        except AuthKeyUnregisteredError as exc:
+            raise RuntimeError(
+                "Telegram session revoked. Generate a new StringSession."
+            ) from exc
 
-            print(f"🔐 Telegram authenticated as: {name}")
+        # Resolve daily channel independently so daily tasks can run even if a
+        # music destination is temporarily unavailable.
+        print(f"\n🔗 Resolving daily channel {DAILY_CHANNEL}...")
+        daily_entity = await client.get_entity(DAILY_CHANNEL)
+        print(f"   ✓ Daily channel resolved: {getattr(daily_entity, 'title', DAILY_CHANNEL)}")
 
-        except AuthKeyUnregisteredError:
+        # Daily tasks run before music forwarding and are date-guarded. On the
+        # first execution, absent state means they run immediately at any time.
+        daily_state = load_daily_state()
+        await run_daily_tasks(client, daily_entity, daily_state, now)
 
-            print(
-                "❌ Session revoked — "
-                "generate a new Telegram StringSession."
-            )
-
-            return
-
-        # ---------------------------------------------------------------
-        # Resolve destinations
-        # ---------------------------------------------------------------
-
-        print("\n🔗 Resolving destinations...")
-
+        print("\n🔗 Resolving music destinations...")
         destinations = []
-
         for cfg in DESTINATIONS_CFG:
-
             try:
-
                 if cfg["kind"] == "invite":
-
-                    entity = await resolve_private_group(
-                        client,
-                        cfg["value"],
-                    )
-
+                    entity = await resolve_private_group(client, cfg["value"])
                 elif cfg["kind"] == "username":
-
-                    entity = await client.get_entity(
-                        cfg["value"]
-                    )
-
+                    entity = await client.get_entity(cfg["value"])
                 else:
-
-                    raise ValueError(
-                        f"Unknown destination kind: {cfg['kind']}"
-                    )
+                    raise ValueError(f"Unknown destination kind: {cfg['kind']}")
 
                 title = getattr(entity, "title", "?")
-
                 match = (
                     norm(cfg["label"]) in norm(title)
                     or norm(title) in norm(cfg["label"])
                 )
-
-                status = (
-                    "✓"
-                    if match
-                    else "⚠️ label mismatch — check config!"
-                )
-
+                status = "✓" if match else "⚠️ label mismatch — check config!"
                 print(
-                    f"   {cfg['label']:18s} → "
-                    f"{title!r}  every {cfg['interval_min']}m  {status}"
+                    f"   {cfg['label']:18s} → {title!r} "
+                    f"every {cfg['interval_min']}m  {status}"
                 )
-
-                destinations.append(
-                    {
-                        "entity": entity,
-                        "label": f"{cfg['label']} ({title})",
-                        "interval_min": cfg["interval_min"],
-                    }
-                )
-
-            except Exception as e:
-
+                destinations.append({
+                    "entity": entity,
+                    "label": f"{cfg['label']} ({title})",
+                    "interval_min": cfg["interval_min"],
+                })
+            except Exception as exc:
                 print(
-                    f"   ❌ could not resolve "
-                    f"{cfg['label']}: "
-                    f"{type(e).__name__}: {e}"
+                    f"   ❌ Could not resolve {cfg['label']}: "
+                    f"{type(exc).__name__}: {exc}"
                 )
-
-        # ---------------------------------------------------------------
-        # Select destinations for this run
-        # ---------------------------------------------------------------
 
         due = get_due_destinations(destinations)
+        print(f"\n📌 Destinations due in this run: {len(due)}")
+        for destination in due:
+            print(f"   → {destination['label']}")
 
         if not due:
-
-            print("\nℹ️  No destinations scheduled for this run.")
+            print("ℹ️ No music destinations are scheduled for this run.")
             return
 
         print(
-            f"\n📌 Destinations for this run: "
-            f"{len(due)}"
+            f"\n📥 Fetching up to {FETCH_LIMIT} messages from {SOURCE_CHANNEL}..."
         )
-
-        for d in due:
-            print(f"   → {d['label']}")
-
-        # ---------------------------------------------------------------
-        # Fetch source messages
-        # ---------------------------------------------------------------
-
-        print(
-            f"\n📥 Fetching up to {FETCH_LIMIT} messages "
-            f"from {SOURCE_CHANNEL}..."
-        )
-
-        messages = await client.get_messages(
-            SOURCE_CHANNEL,
-            limit=FETCH_LIMIT,
-        )
-
+        messages = await client.get_messages(SOURCE_CHANNEL, limit=FETCH_LIMIT)
         songs = [
-            m
-            for m in messages
-            if m.audio and not is_persian_song(m)
+            message for message in messages
+            if message.audio and not is_persian_song(message)
         ]
-
-        print(
-            f"🎵 fetched {len(songs)} eligible "
-            f"non-Persian audio tracks"
-        )
+        print(f"🎵 Found {len(songs)} eligible non-Persian audio tracks.")
 
         if not songs:
-
-            print(
-                "⚠️ No eligible songs found. "
-                "Nothing will be sent."
-            )
-
+            print("⚠️ No eligible songs found. Nothing will be forwarded.")
             return
 
-        # ---------------------------------------------------------------
-        # Send
-        # ---------------------------------------------------------------
-
-        recent_sent = []
-
-        print("\n🚀 Sending...\n")
-
-        successful = 0
-        failed = 0
-
-        for dest in due:
-
+        recent_sent = load_recent_sent()
+        successful = failed = 0
+        print("\n🚀 Forwarding songs...\n")
+        for destination in due:
             ok = await send_to_destination(
-                client,
-                dest,
-                songs,
-                recent_sent,
+                client, daily_entity, destination, songs, recent_sent
             )
-
             if ok:
                 successful += 1
             else:
                 failed += 1
+            # Persist after each destination so a later failure does not lose
+            # IDs from earlier successful forwards.
+            save_json(RECENT_SENT_PATH, recent_sent[-100:])
 
-        # ---------------------------------------------------------------
-        # Summary
-        # ---------------------------------------------------------------
-
-        print("\n" + "=" * 70)
-        print(
-            f"Finished — successful: {successful}, "
-            f"failed: {failed}"
-        )
-        print("=" * 70)
+        print("\n" + "=" * 76)
+        print(f"Finished — successful forwards: {successful}, failed: {failed}")
+        print("=" * 76)
 
     finally:
-
         await client.disconnect()
-        print("🔌 Disconnected")
+        print("🔌 Telegram disconnected.")
 
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
-
     except KeyboardInterrupt:
         print("\n👋 Stopped by user.")
-
-    except Exception as e:
-        print(
-            f"\n💥 Fatal error: "
-            f"{type(e).__name__}: {e}"
-        )
+    except Exception as exc:
+        print(f"\n💥 Fatal error: {type(exc).__name__}: {exc}")
         raise

@@ -2,6 +2,7 @@ name: Telegram Music Scheduler
 
 on:
   schedule:
+    # The hourly run at 00:00 Tehran time also triggers the daily tasks.
     - cron: '0 * * * *'
       timezone: 'Asia/Tehran'
     - cron: '15,30,45 * * * *'
@@ -10,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Select destinations'
+        description: 'Select music destinations'
         required: true
         default: 'all'
         type: choice
@@ -18,6 +19,7 @@ on:
           - all
           - quarter_hour
           - hourly
+          - maintenance_only
 
 permissions:
   contents: write
@@ -29,6 +31,7 @@ concurrency:
 jobs:
   telegram:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -70,14 +73,14 @@ jobs:
           echo "Execution mode: $RUN_MODE"
           python scheduler.py
 
-      - name: Save recent-song history
+      - name: Save persistent state
         if: always()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add recent_sent.json
+          git add recent_sent.json daily_state.json
           if ! git diff --cached --quiet; then
-            git commit -m "Update Telegram song history"
+            git commit -m "Update Telegram automation state"
             git push origin HEAD:main
           else
             echo "No state changes to save."
