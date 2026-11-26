@@ -1,0 +1,6 @@
+.env
+tg_session.txt
+__pycache__/
+*.pyc
+.venv/
+venv/
