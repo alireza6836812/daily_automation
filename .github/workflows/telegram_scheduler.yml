@@ -1,13 +1,9 @@
 name: Telegram Music Scheduler
 
 on:
-  schedule:
-    # The hourly run at 00:00 Tehran time also triggers the daily tasks.
-    - cron: '0 * * * *'
-      timezone: 'Asia/Tehran'
-    - cron: '15,30,45 * * * *'
-      timezone: 'Asia/Tehran'
-
+  # Primary trigger: cron-job.org calls workflow_dispatch.
+  # The native schedule was removed because GitHub's cron is heavily delayed
+  # and produced wrong-time runs. All scheduling is now done externally.
   workflow_dispatch:
     inputs:
       mode:
@@ -55,13 +51,11 @@ jobs:
         id: mode
         shell: bash
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            echo "mode=${{ inputs.mode }}" >> "$GITHUB_OUTPUT"
-          elif [[ "${{ github.event.schedule }}" == "0 * * * *" ]]; then
-            echo "mode=hourly" >> "$GITHUB_OUTPUT"
-          else
-            echo "mode=quarter_hour" >> "$GITHUB_OUTPUT"
+          MODE="${{ inputs.mode }}"
+          if [ -z "$MODE" ]; then
+            MODE="all"
           fi
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
 
       - name: Run Telegram automation
         env:
@@ -81,6 +75,7 @@ jobs:
           git add recent_sent.json daily_state.json
           if ! git diff --cached --quiet; then
             git commit -m "Update Telegram automation state"
+            git pull --rebase origin main
             git push origin HEAD:main
           else
             echo "No state changes to save."
