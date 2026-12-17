@@ -28,9 +28,17 @@ from dotenv import load_dotenv
 from telethon import TelegramClient, functions, types
 from telethon.errors import (
     AuthKeyUnregisteredError,
-    ChatSendVideosForbiddenError,
+    ChatForbiddenError,
     ChatSendMediaForbiddenError,
+    ChatSendVideosForbiddenError,
+    ChatWriteForbiddenError,
     FloodWaitError,
+    InviteHashExpiredError,
+    InviteHashInvalidError,
+    InviteRequestSentError,
+    UserAlreadyParticipantError,
+    UsernameInvalidError,
+    UsernameNotOccupiedError,
 )
 from telethon.sessions import StringSession
 # ============================================================================
@@ -80,7 +88,10 @@ DESTINATIONS_CFG = [
         "interval_min": 15,
     },
     {
-        "label": "Music Group (invite)",
+        # NOTE: 16-char hashes are unusual; Telegram invite hashes are normally
+        # 22 chars. If this destination still fails, paste the full link from
+        # Group info → Invite Links → Copy Link (e.g. https://t.me/+A1b2...22chars)
+        "label": "Private Group (invite)",
         "kind": "invite",
         "value": "i2qSKLMDDKYyMjM0",
         "interval_min": 15,
@@ -199,13 +210,125 @@ def get_due_destinations(destinations):
     raise ValueError(
         f"Invalid RUN_MODE={RUN_MODE!r}. Expected: maintenance_only, quarter_hour, hourly, or all."
     )
+# ============================================================================
+# DESTINATION RESOLVERS
+# ============================================================================
+async def resolve_public_group(client, username: str):
+    """Resolve a public group/channel by @username and join it if needed.
+
+    Returns the entity on success, or None if it cannot be reached.
+    A broadcast channel (not a group) will usually fail later at forward time
+    with ChatWriteForbiddenError unless the account is an admin — that case is
+    handled in send_to_destination().
+    """
+    try:
+        entity = await client.get_entity(username)
+    except UsernameNotOccupiedError:
+        print(f"   ❌ Username does not exist: {username}")
+        return None
+    except UsernameInvalidError:
+        print(f"   ❌ Invalid username format: {username}")
+        return None
+    except Exception as exc:
+        print(f"   ❌ Could not resolve {username}: {type(exc).__name__}: {exc}")
+        return None
+
+    title = getattr(entity, "title", username)
+    kind = type(entity).__name__
+    print(f"   ✓ Resolved {username} → {title!r} ({kind}, id={entity.id})")
+
+    # Try to join if it's a channel/supergroup and the account isn't a member.
+    if isinstance(entity, types.Channel):
+        try:
+            await client(functions.channels.JoinChannelRequest(entity))
+            print(f"   ✓ Joined {title!r}")
+        except UserAlreadyParticipantError:
+            pass  # already a member — normal path
+        except Exception as exc:
+            # Not fatal: maybe the group allows public posting without joining,
+            # or join requires approval. Report and continue — forward attempt
+            # will reveal the real error.
+            print(
+                f"   ⚠️ Could not auto-join {title!r}: "
+                f"{type(exc).__name__}: {exc}"
+            )
+    return entity
 async def resolve_private_group(client, invite_hash: str):
-    invite = await client(functions.messages.CheckChatInviteRequest(invite_hash))
+    """Resolve a private invite link robustly.
+
+    Handles:
+      * already a member
+      * auto-join success
+      * join requires admin approval (InviteRequestSentError)
+      * expired/invalid hash
+      * race with UserAlreadyParticipantError
+    """
+    # Sanity warning — Telegram invite hashes are 22 base64url chars.
+    if len(invite_hash) != 22:
+        print(
+            f"   ⚠️ Invite hash length is {len(invite_hash)} "
+            f"(Telegram normally uses 22). It may be truncated."
+        )
+
+    try:
+        invite = await client(functions.messages.CheckChatInviteRequest(invite_hash))
+    except InviteHashExpiredError:
+        print("   ❌ Invite link has expired. Create a fresh link.")
+        return None
+    except InviteHashInvalidError:
+        print(
+            "   ❌ Invite hash is invalid — the link is probably truncated or "
+            "malformed. Re-copy the full link from Group info → Invite Links."
+        )
+        return None
+    except Exception as exc:
+        print(
+            f"   ❌ CheckChatInvite failed: {type(exc).__name__}: {exc}"
+        )
+        return None
+
     if isinstance(invite, types.ChatInviteAlready):
-        return invite.chat
-    result = await client(functions.messages.ImportChatInviteRequest(invite_hash))
-    print(f"   joined new group: {result.chats[0].title}")
-    return result.chats[0]
+        chat = invite.chat
+        print(
+            f"   ✓ Already a member of {getattr(chat, 'title', '?')!r} "
+            f"(id={chat.id})"
+        )
+        return chat
+
+    # Not a member yet — attempt to join.
+    try:
+        result = await client(functions.messages.ImportChatInviteRequest(invite_hash))
+    except UserAlreadyParticipantError:
+        invite = await client(functions.messages.CheckChatInviteRequest(invite_hash))
+        if isinstance(invite, types.ChatInviteAlready):
+            print(
+                f"   ✓ Already a member of "
+                f"{getattr(invite.chat, 'title', '?')!r}"
+            )
+            return invite.chat
+        return None
+    except InviteRequestSentError:
+        print(
+            "   ⏳ Join request sent — an admin must approve it. "
+            "Approve it from the Telegram app, then run again."
+        )
+        return None
+    except Exception as exc:
+        print(
+            f"   ❌ Could not join via invite: {type(exc).__name__}: {exc}"
+        )
+        return None
+
+    if not result.chats:
+        print("   ❌ Joined but Telegram returned no chat entity.")
+        return None
+
+    chat = result.chats[0]
+    print(
+        f"   ✓ Joined new group: {getattr(chat, 'title', '?')!r} "
+        f"(id={chat.id})"
+    )
+    return chat
 # ============================================================================
 # WEATHER REPORT (compact, clean)
 # ============================================================================
@@ -520,12 +643,26 @@ async def send_to_destination(client, dest, songs, recent_sent):
             recent_sent.append(song.id)
             del recent_sent[:-100]
             return True
-        except (ChatSendVideosForbiddenError, ChatSendMediaForbiddenError) as exc:
+        except (
+            ChatSendVideosForbiddenError,
+            ChatSendMediaForbiddenError,
+            ChatWriteForbiddenError,
+            ChatForbiddenError,
+        ) as exc:
             print(
                 f"   ⏭️ {dest['label']} rejected source msg {song.id}: "
-                f"{type(exc).__name__}"
+                f"{type(exc).__name__} — the account lacks permission to post "
+                f"(needs to be a member with 'Send Media' allowed, or admin "
+                f"in a broadcast channel)."
             )
             continue
+        except FloodWaitError as exc:
+            wait_seconds = int(getattr(exc, "seconds", 0)) + 1
+            print(
+                f"   ⏳ Flood wait from {dest['label']} "
+                f"({wait_seconds}s); skipping this destination for this run."
+            )
+            return False
         except Exception as exc:
             print(
                 f"   ❌ {dest['label']} error: {type(exc).__name__}: {exc}"
@@ -615,9 +752,15 @@ async def main():
                 if cfg["kind"] == "invite":
                     entity = await resolve_private_group(client, cfg["value"])
                 elif cfg["kind"] == "username":
-                    entity = await client.get_entity(cfg["value"])
+                    entity = await resolve_public_group(client, cfg["value"])
                 else:
                     raise ValueError(f"Unknown destination kind: {cfg['kind']}")
+                if entity is None:
+                    print(
+                        f"   ❌ Skipping {cfg['label']}: "
+                        f"could not resolve destination."
+                    )
+                    continue
                 title = getattr(entity, "title", "?")
                 match = (
                     norm(cfg["label"]) in norm(title)
