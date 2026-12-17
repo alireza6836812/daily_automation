@@ -5,12 +5,22 @@ Daily tasks (once per Tehran calendar day, including the first execution):
   2. Backfill the source channel's history on the first scan, then scan only
      messages posted since the previous successful scan; append a clickable
      𓆩 ♬ 𓆪 link where the caption has no link.
+  3. Discover every artist name posted in the source channel, resolve each
+     one on Spotify, and post a two-part release report to @souvenirs_daily:
+     the latest known album/song for every artist, and whichever of those
+     are new since the previous day's check.
 Music forwarding:
   quarter_hour -> 15-min destinations only
   hourly       -> all destinations
   all          -> all destinations (manual testing)
 GitHub Actions handles scheduling. Persistent state is stored in
-recent_sent.json and daily_state.json in the repository root.
+recent_sent.json, daily_state.json and artist_release_state.json in the
+repository root.
+
+Dependencies: telethon, python-dotenv, and (for the artist release report)
+spotapi — install with `pip install spotapi`. If spotapi isn't installed,
+the artist release report is skipped automatically and everything else
+keeps working.
 """
 import asyncio
 import json
@@ -41,6 +51,10 @@ from telethon.errors import (
     UsernameNotOccupiedError,
 )
 from telethon.sessions import StringSession
+try:
+    from spotapi import Catalogue
+except ImportError:
+    Catalogue = None
 # ============================================================================
 # CONFIGURATION
 # ============================================================================
@@ -111,6 +125,34 @@ DESTINATIONS_CFG = [
         "interval_min": 60,
     },
 ]
+# ============================================================================
+# SPOTIFY ARTIST RELEASE REPORT (daily)
+# ============================================================================
+ARTIST_STATE_PATH = BASE_DIR / "artist_release_state.json"
+ARTIST_REPORT_ENABLED = os.getenv("ARTIST_REPORT_ENABLED", "true").strip().lower() not in (
+    "0", "false", "no", "off",
+)
+# 0 means scan the whole channel's history for artist names on the first run,
+# exactly like CAPTION_SCAN_LIMIT. Later runs only look at new messages.
+ARTIST_SCAN_LIMIT = int(os.getenv("ARTIST_SCAN_LIMIT", "0"))
+# How many not-yet-resolved artist names to look up on Spotify in one run.
+# 0 means unlimited; set this if a very large first-run backlog risks timing
+# out a single GitHub Actions job — the backlog shrinks over following runs.
+ARTIST_RESOLVE_PER_RUN = int(os.getenv("ARTIST_RESOLVE_PER_RUN", "0"))
+ARTIST_SEARCH_CONCURRENCY = max(1, min(10, int(os.getenv("ARTIST_SEARCH_CONCURRENCY", "5"))))
+ARTIST_RELEASE_FETCH_CONCURRENCY = max(1, min(10, int(os.getenv("ARTIST_RELEASE_FETCH_CONCURRENCY", "5"))))
+# How many pages of get_artist_releases() to read per artist before picking
+# the newest item. Spotify returns releases newest-first, so 1 page is
+# normally enough and keeps hundreds of artists fast to process.
+ARTIST_RELEASES_PAGE_LIMIT = max(1, int(os.getenv("ARTIST_RELEASES_PAGE_LIMIT", "1")))
+SPOTIFY_API_TIMEOUT = int(os.getenv("SPOTIFY_API_TIMEOUT", "120"))
+TELEGRAM_MESSAGE_LIMIT = 4096
+TELEGRAM_CHUNK_SOFT_LIMIT = 3800  # headroom under Telegram's hard 4096 cap
+# Splits a performer tag like "A feat. B & C" into individual artist names.
+_ARTIST_NAME_SPLIT_PATTERN = re.compile(
+    r"\s*(?:,|/|&|;|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bx\b|\band\b|\bvs\.?\b)\s*",
+    re.IGNORECASE,
+)
 # ============================================================================
 # PERSIAN ARTIST FILTER (preserved from the original script)
 # ============================================================================
@@ -184,6 +226,15 @@ def load_daily_state() -> dict:
     data = load_json(DAILY_STATE_PATH, {})
     if not isinstance(data, dict):
         raise ValueError("daily_state.json must contain a JSON object.")
+    return data
+def load_artist_state() -> dict:
+    data = load_json(ARTIST_STATE_PATH, {})
+    if not isinstance(data, dict):
+        raise ValueError("artist_release_state.json must contain a JSON object.")
+    data.setdefault("artist_scan_last_id", 0)
+    data.setdefault("known_artists", {})   # norm(name) -> display name
+    data.setdefault("spotify_uri", {})     # norm(name) -> "spotify:artist:ID" or None
+    data.setdefault("last_release", {})    # norm(name) -> {"uri","name","date"}
     return data
 def tehran_now() -> datetime:
     return datetime.now(TEHRAN_TZ)
@@ -646,6 +697,277 @@ async def maintain_source_captions(client, state: dict) -> tuple[int, int, int]:
     )
     return checked, edited, failed
 # ============================================================================
+# ARTIST DISCOVERY (scans the source channel for performer names)
+# ============================================================================
+def split_artist_names(raw: str) -> list[str]:
+    """Split a performer tag like 'A feat. B & C' into individual names."""
+    if not raw or not raw.strip():
+        return []
+    parts = _ARTIST_NAME_SPLIT_PATTERN.split(raw)
+    names = []
+    for part in parts:
+        name = part.strip(" -–—_\t")
+        if name:
+            names.append(name)
+    return names
+async def collect_known_artists(client, state: dict) -> int:
+    """Scan the source channel for performer names and merge new ones into
+    state['known_artists']. Resumable: only scans messages newer than the
+    last recorded ID, exactly like maintain_source_captions().
+
+    Returns the number of newly discovered artist names.
+    """
+    last_id = int(state.get("artist_scan_last_id", 0) or 0)
+    limit = ARTIST_SCAN_LIMIT if ARTIST_SCAN_LIMIT > 0 else None
+    scan_description = (
+        f"latest {limit} messages" if limit else
+        (f"new messages after ID {last_id}" if last_id else "full channel history")
+    )
+    print(f"\n🎤 Scanning {SOURCE_CHANNEL} for artist names: {scan_description}.")
+    known = state.setdefault("known_artists", {})
+    added = 0
+    checked = 0
+    highest_id = None
+    async for message in client.iter_messages(
+        SOURCE_CHANNEL,
+        limit=limit,
+        min_id=last_id if last_id > 0 else 0,
+    ):
+        if message is None or message.action:
+            continue
+        if highest_id is None or message.id > highest_id:
+            highest_id = message.id
+        if not message.audio:
+            continue
+        checked += 1
+        performer = getattr(message.audio, "performer", "") or ""
+        for name in split_artist_names(performer):
+            key = norm(name)
+            if not key:
+                continue
+            if key not in known:
+                known[key] = name
+                added += 1
+    if highest_id is not None:
+        state["artist_scan_last_id"] = max(last_id, highest_id)
+    print(
+        f"   Artist scan finished: checked={checked} songs, "
+        f"new artists={added}, total known={len(known)}."
+    )
+    return added
+# ============================================================================
+# SPOTIFY LOOKUPS (artist resolution + latest releases)
+# ============================================================================
+def release_date(item) -> str:
+    """Return a clean 'YYYY-MM-DD' (or 'YYYY' / 'YYYY-MM') date string."""
+    date = getattr(item, "date", None) or getattr(item, "release_date", None)
+    if date is None:
+        return ""
+    year = getattr(date, "year", None)
+    if year is not None:
+        parts = [f"{int(year):04d}"]
+        month = getattr(date, "month", None)
+        day = getattr(date, "day", None)
+        if month is not None:
+            parts.append(f"{int(month):02d}")
+            if day is not None:
+                parts.append(f"{int(day):02d}")
+        return "-".join(parts)
+    if hasattr(date, "isoformat"):
+        return date.isoformat()
+    return str(date)
+def web_url(item) -> str:
+    """Turn 'spotify:album:ID' into a clickable open.spotify.com URL."""
+    uri = getattr(item, "uri", None) or getattr(item, "url", None)
+    if not uri:
+        return ""
+    s = str(uri)
+    if s.startswith("spotify:"):
+        parts = s.split(":")
+        if len(parts) == 3:
+            return f"https://open.spotify.com/{parts[1]}/{parts[2]}"
+    return s
+def item_kind(item) -> str:
+    return (getattr(item, "type", None)
+            or getattr(item, "album_type", None)
+            or getattr(item, "kind", None)
+            or "release")
+async def resolve_artist_uri(spotify, name: str):
+    """Search Spotify for `name`; return (uri, matched_name) or (None, None).
+
+    Prefers an exact (normalized) name match on the first results page;
+    otherwise falls back to the top result, since Spotify's own ranking is
+    usually the best available signal for a free-text artist name.
+    """
+    target = norm(name)
+    try:
+        async for page in spotify.search_artists(name, limit=10):
+            if not page:
+                return None, None
+            for artist in page:
+                if norm(getattr(artist, "name", "")) == target:
+                    return artist.uri, artist.name
+            first = page[0]
+            return first.uri, getattr(first, "name", name)
+    except Exception as exc:
+        print(f"   ❌ Spotify search failed for {name!r}: {type(exc).__name__}: {exc}")
+    return None, None
+async def resolve_all_artists(spotify, state: dict) -> None:
+    """Resolve every not-yet-cached known artist to a Spotify artist URI.
+
+    A failed/not-found lookup is cached as None so it isn't retried every
+    single run; delete its entry from artist_release_state.json to force a
+    re-check later.
+    """
+    known = state.get("known_artists", {})
+    uri_cache = state.setdefault("spotify_uri", {})
+    to_resolve = [key for key in known if key not in uri_cache]
+    if ARTIST_RESOLVE_PER_RUN > 0:
+        to_resolve = to_resolve[:ARTIST_RESOLVE_PER_RUN]
+    if not to_resolve:
+        print("\n🔍 No new artists to resolve on Spotify.")
+        return
+    print(f"\n🔍 Resolving {len(to_resolve)} artist(s) on Spotify...")
+    semaphore = asyncio.Semaphore(ARTIST_SEARCH_CONCURRENCY)
+    async def resolve_one(key):
+        async with semaphore:
+            uri, matched_name = await resolve_artist_uri(spotify, known[key])
+            return key, uri, matched_name
+    results = await asyncio.gather(*(resolve_one(key) for key in to_resolve))
+    found = 0
+    for key, uri, matched_name in results:
+        uri_cache[key] = uri  # None is a valid "not found" cache entry
+        if uri:
+            found += 1
+    print(f"   Resolved {found}/{len(to_resolve)} artist(s).")
+async def fetch_latest_release(spotify, artist_uri: str):
+    """Return the most recent release for an artist, or None."""
+    try:
+        best = None
+        pages_seen = 0
+        async for page in spotify.get_artist_releases(artist_uri, kind="all", limit=50):
+            for item in page:
+                if best is None or release_date(item) > release_date(best):
+                    best = item
+            pages_seen += 1
+            if pages_seen >= ARTIST_RELEASES_PAGE_LIMIT:
+                break
+        return best
+    except Exception as exc:
+        print(f"   ❌ Could not fetch releases for {artist_uri}: {type(exc).__name__}: {exc}")
+        return None
+async def build_artist_release_report(spotify, state: dict) -> tuple[list[str], list[str]]:
+    """Fetch the latest release for every resolved artist.
+
+    Returns (last_lines, new_lines):
+      - last_lines: one line per artist with its current latest release —
+        the full "last albums/songs" directory.
+      - new_lines: the subset of those that differ from the cached release
+        recorded on a previous run — the "new albums/songs" highlights.
+        On an artist's very first check there's nothing to compare against,
+        so it only seeds the baseline and isn't reported as "new".
+    """
+    known = state.get("known_artists", {})
+    uri_cache = state.get("spotify_uri", {})
+    last_release_cache = state.setdefault("last_release", {})
+    resolvable = [(key, uri_cache[key]) for key in known if uri_cache.get(key)]
+    print(f"\n🎧 Fetching latest releases for {len(resolvable)} resolved artist(s)...")
+    semaphore = asyncio.Semaphore(ARTIST_RELEASE_FETCH_CONCURRENCY)
+    async def fetch_one(key, uri):
+        async with semaphore:
+            release = await fetch_latest_release(spotify, uri)
+            return key, release
+    results = await asyncio.gather(*(fetch_one(key, uri) for key, uri in resolvable))
+    last_lines = []
+    new_lines = []
+    for key, release in sorted(results, key=lambda r: known.get(r[0], r[0]).lower()):
+        display_name = known.get(key, key)
+        if release is None:
+            continue
+        name = getattr(release, "name", "Unknown")
+        date = release_date(release) or "Unknown date"
+        kind = item_kind(release)
+        url = web_url(release)
+        uri = getattr(release, "uri", None) or getattr(release, "url", None)
+        line = f"• {display_name} — {name} [{kind}] ({date})"
+        if url:
+            line += f"\n  {url}"
+        last_lines.append(line)
+        previous = last_release_cache.get(key)
+        if previous is not None and (
+            previous.get("uri") != uri or previous.get("name") != name
+        ):
+            new_lines.append(line)
+        last_release_cache[key] = {"uri": uri, "name": name, "date": date}
+    print(
+        f"   Release fetch finished: {len(last_lines)} artist(s) with releases, "
+        f"{len(new_lines)} new since last check."
+    )
+    return last_lines, new_lines
+# ============================================================================
+# ARTIST RELEASE REPORT DELIVERY (chunked Telegram messages)
+# ============================================================================
+def chunk_report_lines(lines: list[str], header: str, soft_limit: int = TELEGRAM_CHUNK_SOFT_LIMIT):
+    """Group lines into Telegram-sized chunks, leaving room for `header`."""
+    chunks = []
+    current = []
+    current_len = len(header) + 2
+    for line in lines:
+        extra = len(line) + 1
+        if current and current_len + extra > soft_limit:
+            chunks.append(current)
+            current = []
+            current_len = len(header) + 2
+        current.append(line)
+        current_len += extra
+    if current:
+        chunks.append(current)
+    return chunks
+async def send_report_section(client, entity, title: str, lines: list[str], empty_text: str) -> None:
+    if not lines:
+        await client.send_message(entity, f"{title}\n\n{empty_text}", link_preview=False)
+        return
+    chunks = chunk_report_lines(lines, title)
+    total = len(chunks)
+    for index, chunk_lines in enumerate(chunks, start=1):
+        part_label = f" ({index}/{total})" if total > 1 else ""
+        body = f"{title}{part_label}\n\n" + "\n".join(chunk_lines)
+        await client.send_message(entity, body[:TELEGRAM_MESSAGE_LIMIT], link_preview=False)
+        if index < total:
+            await asyncio.sleep(1)  # be gentle with flood limits between parts
+async def send_artist_release_report(client, daily_entity, state: dict) -> None:
+    await collect_known_artists(client, state)
+    save_json(ARTIST_STATE_PATH, state)
+    if not state.get("known_artists"):
+        print("   ℹ️ No artists discovered yet; skipping Spotify report.")
+        return
+    async with Catalogue() as spotify:
+        await asyncio.wait_for(
+            resolve_all_artists(spotify, state), timeout=SPOTIFY_API_TIMEOUT * 5
+        )
+        save_json(ARTIST_STATE_PATH, state)
+        last_lines, new_lines = await asyncio.wait_for(
+            build_artist_release_report(spotify, state), timeout=SPOTIFY_API_TIMEOUT * 5
+        )
+    save_json(ARTIST_STATE_PATH, state)
+    print(
+        f"\n📨 Sending artist release report: {len(last_lines)} artist(s), "
+        f"{len(new_lines)} new release(s)."
+    )
+    await send_report_section(
+        client, daily_entity,
+        "🎼 LAST ALBUMS / SONGS",
+        last_lines,
+        "No resolved artists yet.",
+    )
+    await send_report_section(
+        client, daily_entity,
+        "🆕 NEW ALBUMS / SONGS",
+        new_lines,
+        "No new releases since the last check.",
+    )
+    print("   ✅ Artist release report sent to souvenirs_daily.")
+# ============================================================================
 # MUSIC FORWARDING
 # ============================================================================
 async def forward_with_link_stripped(client, dest_entity, song):
@@ -771,6 +1093,22 @@ async def run_daily_tasks(client, daily_entity, state: dict, now: datetime) -> N
                 )
         except Exception as exc:
             print(f"   ❌ Caption maintenance failed: {type(exc).__name__}: {exc}")
+    if not ARTIST_REPORT_ENABLED:
+        pass
+    elif Catalogue is None:
+        print(
+            "\n   ⚠️ spotapi is not installed; skipping the artist release "
+            "report. Install it with `pip install spotapi`."
+        )
+    elif state.get("last_artist_report_date") != today:
+        try:
+            artist_state = load_artist_state()
+            await send_artist_release_report(client, daily_entity, artist_state)
+            state["last_artist_report_date"] = today
+            changed = True
+            save_json(DAILY_STATE_PATH, state)
+        except Exception as exc:
+            print(f"   ❌ Artist release report failed: {type(exc).__name__}: {exc}")
     if not changed:
         print(f"\n📅 Daily tasks already completed for {today} (or are pending retry).")
 # ============================================================================
