@@ -86,12 +86,17 @@ DESTINATIONS_CFG = [
         "kind": "username",
         "value": "@GHplayli3t",
         "interval_min": 15,
+        # This destination rejects posts whose caption contains a link, so the
+        # source caption's link is stripped before forwarding and restored after.
+        "strip_link_before_forward": True,
     },
     {
         "label": "Amis Music",
         "kind": "invite",
         "value": "i2qSKLMDDKYyMjM0",
         "interval_min": 15,
+        # Same restriction as Matin Playlist — see note above.
+        "strip_link_before_forward": True,
     },
     {
         "label": "ÃAKLAB Music",
@@ -506,6 +511,26 @@ def caption_contains_link(message) -> bool:
     return False
 def utf16_length(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
+def strip_trailing_link(text: str, entities):
+    """Reverse of the link-append done by _edit_one_source_caption().
+
+    If `text` ends with the CAPTION_LINK_LABEL (optionally preceded by a blank
+    line), returns (text_without_label, entities_without_its_link_entity, True).
+    Otherwise returns (text, entities, False) unchanged.
+    """
+    if not text.endswith(CAPTION_LINK_LABEL):
+        return text, list(entities or []), False
+    prefix = text[: -len(CAPTION_LINK_LABEL)].rstrip("\n")
+    suffix_start = utf16_length(text[: -len(CAPTION_LINK_LABEL)])
+    kept_entities = []
+    for entity in (entities or []):
+        if (
+            isinstance(entity, (types.MessageEntityTextUrl, types.MessageEntityUrl))
+            and entity.offset >= suffix_start
+        ):
+            continue  # this is the appended link entity — drop it
+        kept_entities.append(entity)
+    return prefix, kept_entities, True
 async def _edit_one_source_caption(client, message, semaphore) -> bool:
     """Edit one message if it has no URL or Telegram link entity."""
     original = message.message or ""
@@ -623,14 +648,60 @@ async def maintain_source_captions(client, state: dict) -> tuple[int, int, int]:
 # ============================================================================
 # MUSIC FORWARDING
 # ============================================================================
+async def forward_with_link_stripped(client, dest_entity, song):
+    """Forward `song` to dest_entity, but with the trailing link temporarily
+    removed from the source message's caption.
+
+    Some destinations reject posts whose caption contains a link. The source
+    message's caption is edited to drop the link, forwarded, then always
+    restored to its original (linked) form, even if the forward fails.
+    """
+    original_text = song.message or ""
+    original_entities = list(song.entities or [])
+    stripped_text, stripped_entities, had_link = strip_trailing_link(
+        original_text, original_entities
+    )
+    if not had_link:
+        # Nothing to strip (caption maintenance hasn't touched this message
+        # yet, or it had no caption) — just forward it as-is.
+        return await client.forward_messages(dest_entity, song)
+    await client.edit_message(
+        SOURCE_CHANNEL,
+        song.id,
+        stripped_text,
+        parse_mode=None,
+        formatting_entities=stripped_entities,
+        link_preview=False,
+    )
+    try:
+        return await client.forward_messages(dest_entity, song.id)
+    finally:
+        try:
+            await client.edit_message(
+                SOURCE_CHANNEL,
+                song.id,
+                original_text,
+                parse_mode=None,
+                formatting_entities=original_entities,
+                link_preview=False,
+            )
+        except Exception as exc:
+            print(
+                f"   ⚠️ Could not restore link on source message {song.id} "
+                f"after stripped forward: {type(exc).__name__}: {exc}"
+            )
 async def send_to_destination(client, dest, songs, recent_sent):
     pool = [song for song in songs if song.id not in recent_sent]
     if not pool:
         pool = songs[:]
     random.shuffle(pool)
+    strip_link = dest.get("strip_link_before_forward", False)
     for song in pool[:10]:
         try:
-            await client.forward_messages(dest["entity"], song)
+            if strip_link:
+                await forward_with_link_stripped(client, dest["entity"], song)
+            else:
+                await client.forward_messages(dest["entity"], song)
             artist = (getattr(song.audio, "performer", "") or "—") if song.audio else "—"
             title = (getattr(song.audio, "title", "") or "—") if song.audio else "—"
             print(
