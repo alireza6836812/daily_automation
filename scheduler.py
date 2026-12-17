@@ -82,16 +82,13 @@ DESTINATIONS_CFG = [
         "interval_min": 15,
     },
     {
-        "label": "GHplayli3t",
+        "label": "Matin Playlist",
         "kind": "username",
         "value": "@GHplayli3t",
         "interval_min": 15,
     },
     {
-        # NOTE: 16-char hashes are unusual; Telegram invite hashes are normally
-        # 22 chars. If this destination still fails, paste the full link from
-        # Group info → Invite Links → Copy Link (e.g. https://t.me/+A1b2...22chars)
-        "label": "Private Group (invite)",
+        "label": "Amis Music",
         "kind": "invite",
         "value": "i2qSKLMDDKYyMjM0",
         "interval_min": 15,
